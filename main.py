@@ -29,6 +29,7 @@ import random
 import time
 import hashlib
 import asyncio
+import inspect
 from enum import Enum, auto
 from typing import List, Dict, Optional, Tuple, Set, Any
 from urllib.parse import urlparse
@@ -1240,12 +1241,16 @@ class ForwardReader(Star):
 
         if priority == AnalysisPriority.MANUAL:
             self.slogger.info(trace_id, "task_execute", "立即执行手动任务")
-            await self._execute_analysis_task(task)
+            llm_request = await self._execute_analysis_task(task)
         else:
             self.slogger.info(
                 trace_id, "task_execute", "延迟触发自动任务", delay=task.delay_seconds
             )
-            asyncio.create_task(self._delayed_analysis(task))
+            llm_request = await self._delayed_analysis(task)
+
+        # ProviderRequest 必须由事件处理器 yield，才能进入框架的 LLM 流程。
+        if llm_request is not None:
+            yield llm_request
 
     async def _delayed_analysis(self, task: AnalysisTask):
         """延迟分析（用于自动分析模式）"""
@@ -1266,7 +1271,7 @@ class ForwardReader(Star):
                 )
                 return
 
-            await self._execute_analysis_task(task)
+            return await self._execute_analysis_task(task)
         except asyncio.CancelledError:
             self.slogger.debug(task.task_id, "delayed_analysis", "延迟任务被取消")
         except Exception as e:
@@ -1444,24 +1449,29 @@ class ForwardReader(Star):
             setattr(task.event, "_forward_reader_context_track", track_info)
 
             if task.is_direct_analysis:
-                await task.event.request_llm(
+                llm_request = task.event.request_llm(
                     prompt=llm_prompt,
                     image_urls=image_urls_to_use,
                     contexts=[],
                     session_id=None,
                 )
             else:
-                await task.event.request_llm(
+                llm_request = task.event.request_llm(
                     prompt=llm_prompt, image_urls=image_urls_to_use
                 )
+
+            if inspect.isawaitable(llm_request):
+                llm_request = await llm_request
 
             metrics.llm_end_time = time.time()
             self.slogger.info(
                 trace_id,
                 "context_write",
-                "已提交到框架LLM流程，等待on_llm_response回填上下文",
+                "LLM请求已准备，等待框架完成回复与上下文回填",
             )
-            task.event.stop_event()
+            # 旧版异步接口可能已自行提交；返回请求对象时不能阻断框架流程。
+            if llm_request is None:
+                task.event.stop_event()
 
             if self.logging_config.get("enable_performance_log", True):
                 self.slogger.performance(trace_id, metrics)
@@ -1472,6 +1482,7 @@ class ForwardReader(Star):
                 "分析完成",
                 duration=f"{metrics.total_duration:.2f}s",
             )
+            return llm_request
 
         except Exception as e:
             self.slogger.error(trace_id, "analysis_error", f"分析过程异常: {e}")
